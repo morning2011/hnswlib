@@ -1,4 +1,6 @@
 #include <iostream>
+#include <cstring>
+#include <mutex>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -327,16 +329,41 @@ class Index {
             }
         }
 
-        std::vector<std::vector<data_t>> data;
-        for (auto id : ids) {
-            data.push_back(appr_alg->template getDataByLabel<data_t>(id));
-        }
         if (return_type == "list") {
+            // Preserve the historical list-of-lists representation and
+            // per-label exception semantics.
+            std::vector<std::vector<data_t>> data;
+            data.reserve(ids.size());
+            for (auto id : ids) {
+                data.push_back(appr_alg->template getDataByLabel<data_t>(id));
+            }
             return py::cast(data);
         }
-        if (return_type == "numpy") {
-            return py::array_t< data_t, py::array::c_style | py::array::forcecast >(py::cast(data));
+
+        // Fast numpy path: allocate the single output array up front and copy
+        // each stored vector straight into its row. No per-vector allocations
+        // or intermediate nested containers, so the tracked peak is the
+        // output array (plus the small ids vector) and the result owns its
+        // own memory once the call returns.
+        py::array_t < data_t, py::array::c_style | py::array::forcecast >
+            result(py::array::ShapeContainer({ids.size(), static_cast<size_t>(dim)}));
+        auto result_buffer = result.request();
+        data_t* result_data = static_cast<data_t*>(result_buffer.ptr);
+        const size_t row_bytes = static_cast<size_t>(dim) * sizeof(data_t);
+
+        for (size_t i = 0; i < ids.size(); i++) {
+            const hnswlib::labeltype label = static_cast<hnswlib::labeltype>(ids[i]);
+            // Mirrors getDataByLabel: hold the per-label operation lock while
+            // touching the element, and treat deleted labels as missing.
+            std::unique_lock<std::mutex> lock_label(appr_alg->getLabelOpMutex(label));
+            hnswlib::tableint internal_id = appr_alg->getInternalIdByLabel(label);
+            if (internal_id == hnswlib::kInvalidInternalId) {
+                throw std::runtime_error("Label not found");
+            }
+            std::memcpy(result_data + i * static_cast<size_t>(dim),
+                        appr_alg->getDataByInternalId(internal_id), row_bytes);
         }
+        return std::move(result);
     }
 
 
