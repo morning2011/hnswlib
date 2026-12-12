@@ -182,6 +182,25 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     };
 
 
+    // RAII wrapper that always returns a borrowed VisitedList to the pool,
+    // including when a filter functor or a distance computation throws.
+    class VisitedListGuard {
+        VisitedListPool* pool_;
+        VisitedList* vl_;
+
+     public:
+        VisitedListGuard(VisitedListPool* pool, VisitedList* vl) : pool_(pool), vl_(vl) {}
+
+        ~VisitedListGuard() {
+            pool_->releaseVisitedList(vl_);
+        }
+
+        VisitedList* get() const {
+            return vl_;
+        }
+    };
+
+
     void setEf(size_t ef) {
         ef_ = ef;
     }
@@ -245,6 +264,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst>
     searchBaseLayer(tableint ep_id, const void *data_point, int layer) {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
+        VisitedListGuard vl_guard(visited_list_pool_.get(), vl);
         vl_type *visited_array = vl->mass;
         vl_type visited_array_tag = vl->curV;
 
@@ -325,7 +345,6 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 }
             }
         }
-        visited_list_pool_->releaseVisitedList(vl);
 
         return top_candidates;
     }
@@ -341,6 +360,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         BaseFilterFunctor* isIdAllowed = nullptr,
         BaseSearchStopCondition<dist_t>* stop_condition = nullptr) const {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
+        VisitedListGuard vl_guard(visited_list_pool_.get(), vl);
         vl_type *visited_array = vl->mass;
         vl_type visited_array_tag = vl->curV;
 
@@ -467,7 +487,6 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
-        visited_list_pool_->releaseVisitedList(vl);
         return top_candidates;
     }
 

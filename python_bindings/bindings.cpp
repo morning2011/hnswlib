@@ -8,6 +8,8 @@
 #include <atomic>
 #include <stdlib.h>
 #include <assert.h>
+#include <memory>
+#include <unordered_set>
 
 namespace py = pybind11;
 using namespace pybind11::literals;  // needed to bring in _a literal
@@ -90,10 +92,108 @@ class CustomFilterFunctor: public hnswlib::BaseFilterFunctor {
         filter = f;
     }
 
-    bool operator()(hnswlib::labeltype id) {
+    bool operator()(hnswlib::labeltype id) override {
         return filter(id);
     }
 };
+
+
+// Native filter backed by a C++ hash set of allowed labels. Unlike the Python
+// callable path it never takes the GIL, so multithreaded filtered searches
+// scale across threads instead of serializing on the interpreter.
+class AllowedLabelsFilter: public hnswlib::BaseFilterFunctor {
+    std::unordered_set<hnswlib::labeltype> allowed_labels_;
+
+ public:
+    explicit AllowedLabelsFilter(std::unordered_set<hnswlib::labeltype> allowed_labels)
+        : allowed_labels_(std::move(allowed_labels)) {}
+
+    bool operator()(hnswlib::labeltype id) override {
+        return allowed_labels_.find(id) != allowed_labels_.end();
+    }
+};
+
+
+// Owns whichever filter implementation a knn_query call needs. The object is
+// built while the GIL is held and used only after it is released.
+struct QueryFilter {
+    std::unique_ptr<CustomFilterFunctor> callable_filter;
+    std::unique_ptr<AllowedLabelsFilter> labels_filter;
+
+    hnswlib::BaseFilterFunctor* get() const {
+        if (labels_filter) return labels_filter.get();
+        if (callable_filter) return callable_filter.get();
+        return nullptr;
+    }
+};
+
+
+// Builds the filter for a knn_query call from a Python object:
+//   - None / omitted: no filtering
+//   - a Python callable: existing per-label callback semantics (GIL taken per call)
+//   - any other iterable (list, tuple, set, numpy array, ...): a native
+//     allow-list of labels, evaluated without touching the interpreter
+inline QueryFilter build_query_filter(const py::object& filter) {
+    QueryFilter result;
+    if (filter.is_none()) {
+        return result;
+    }
+    if (py::isinstance<py::function>(filter) || py::hasattr(filter, "__call__")) {
+        result.callable_filter.reset(
+            new CustomFilterFunctor(filter.cast<std::function<bool(hnswlib::labeltype)>>()));
+        return result;
+    }
+
+    std::unordered_set<hnswlib::labeltype> allowed_labels;
+    py::array_t<hnswlib::labeltype, py::array::c_style | py::array::forcecast> labels_array;
+    bool is_numpy_array = false;
+    try {
+        labels_array = py::array_t<hnswlib::labeltype,
+            py::array::c_style | py::array::forcecast>::ensure(filter);
+        is_numpy_array = static_cast<bool>(labels_array);
+    } catch (const std::exception&) {
+        PyErr_Clear();
+        is_numpy_array = false;
+    }
+
+    if (is_numpy_array) {
+        auto buffer = labels_array.request();
+        if (buffer.ndim != 1) {
+            throw std::invalid_argument(
+                "filter label set must be a one-dimensional array of labels");
+        }
+        const hnswlib::labeltype* data = labels_array.data();
+        size_t size = buffer.shape[0];
+        allowed_labels.reserve(size);
+        for (size_t i = 0; i < size; i++) {
+            allowed_labels.insert(data[i]);
+        }
+    } else {
+        try {
+            // Generic iterable path: handles list, tuple, set, frozenset,
+            // generators and any other Python iterable of integer labels.
+            auto iter = py::iter(filter);
+            if (py::hasattr(filter, "__len__")) {
+                allowed_labels.reserve(py::len(filter));
+            }
+            for (py::handle item : iter) {
+                allowed_labels.insert(item.cast<hnswlib::labeltype>());
+            }
+        } catch (const py::error_already_set&) {
+            // Drop the pending Python error before raising a C++ exception so
+            // that the binding boundary does not see two error states.
+            PyErr_Clear();
+            throw std::invalid_argument(
+                "filter must be a callable, an iterable of integer labels, or None");
+        } catch (const std::exception&) {
+            PyErr_Clear();
+            throw std::invalid_argument(
+                "filter must be a callable, an iterable of integer labels, or None");
+        }
+    }
+    result.labels_filter.reset(new AllowedLabelsFilter(std::move(allowed_labels)));
+    return result;
+}
 
 
 inline void get_input_array_shapes(const py::buffer_info& buffer, size_t* rows, size_t* features) {
@@ -615,31 +715,36 @@ class Index {
         py::object input,
         size_t k = 1,
         int num_threads = -1,
-        const std::function<bool(hnswlib::labeltype)>& filter = nullptr) {
+        py::object filter = py::none()) {
         py::array_t < dist_t, py::array::c_style | py::array::forcecast > items(input);
         auto buffer = items.request();
-        hnswlib::labeltype* data_numpy_l;
-        dist_t* data_numpy_d;
         size_t rows, features;
 
         if (num_threads <= 0)
             num_threads = num_threads_default;
 
+        // Build the filter while the GIL is held. An iterable of labels is
+        // converted into a native hash set so that multithreaded searches do
+        // not call back into Python.
+        QueryFilter query_filter = build_query_filter(filter);
+        hnswlib::BaseFilterFunctor* p_idFilter = query_filter.get();
+
+        get_input_array_shapes(buffer, &rows, &features);
+
+        // avoid using threads when the number of searches is small:
+        if (rows <= num_threads * 4) {
+            num_threads = 1;
+        }
+
+        // unique_ptr guarantees the buffers are freed if a search throws
+        // (e.g. not enough allowed neighbors), so failed calls do not leak.
+        std::unique_ptr<hnswlib::labeltype[]> labels_holder(new hnswlib::labeltype[rows * k]);
+        std::unique_ptr<dist_t[]> distances_holder(new dist_t[rows * k]);
+        hnswlib::labeltype* data_numpy_l = labels_holder.get();
+        dist_t* data_numpy_d = distances_holder.get();
+
         {
             py::gil_scoped_release l;
-            get_input_array_shapes(buffer, &rows, &features);
-
-            // avoid using threads when the number of searches is small:
-            if (rows <= num_threads * 4) {
-                num_threads = 1;
-            }
-
-            data_numpy_l = new hnswlib::labeltype[rows * k];
-            data_numpy_d = new dist_t[rows * k];
-
-            // Warning: search with a filter works slow in python in multithreaded mode. For best performance set num_threads=1
-            CustomFilterFunctor idFilter(filter);
-            CustomFilterFunctor* p_idFilter = filter ? &idFilter : nullptr;
 
             if (normalize == false) {
                 ParallelFor(0, rows, num_threads, [&](size_t row, size_t threadId) {
@@ -676,13 +781,19 @@ class Index {
                     }
                 });
             }
+
         }
+
+        // GIL is held again: hand the buffers over to numpy arrays.
+        labels_holder.release();
+        distances_holder.release();
+
         py::capsule free_when_done_l(data_numpy_l, [](void* f) {
             delete[] f;
-            });
+        });
         py::capsule free_when_done_d(data_numpy_d, [](void* f) {
             delete[] f;
-            });
+        });
 
         return py::make_tuple(
             py::array_t<hnswlib::labeltype>(
@@ -853,25 +964,31 @@ class BFIndex {
         py::object input,
         size_t k = 1,
         int num_threads = -1,
-        const std::function<bool(hnswlib::labeltype)>& filter = nullptr) {
+        py::object filter = py::none()) {
         py::array_t < dist_t, py::array::c_style | py::array::forcecast > items(input);
         auto buffer = items.request();
-        hnswlib::labeltype *data_numpy_l;
-        dist_t *data_numpy_d;
         size_t rows, features;
 
         if (num_threads <= 0)
             num_threads = num_threads_default;
 
+        // Build the filter while the GIL is held. An iterable of labels is
+        // converted into a native hash set so that multithreaded searches do
+        // not call back into Python.
+        QueryFilter query_filter = build_query_filter(filter);
+        hnswlib::BaseFilterFunctor* p_idFilter = query_filter.get();
+
+        get_input_array_shapes(buffer, &rows, &features);
+
+        // unique_ptr guarantees the buffers are freed if a search throws
+        // (e.g. not enough allowed neighbors), so failed calls do not leak.
+        std::unique_ptr<hnswlib::labeltype[]> labels_holder(new hnswlib::labeltype[rows * k]);
+        std::unique_ptr<dist_t[]> distances_holder(new dist_t[rows * k]);
+        hnswlib::labeltype *data_numpy_l = labels_holder.get();
+        dist_t *data_numpy_d = distances_holder.get();
+
         {
             py::gil_scoped_release l;
-            get_input_array_shapes(buffer, &rows, &features);
-
-            data_numpy_l = new hnswlib::labeltype[rows * k];
-            data_numpy_d = new dist_t[rows * k];
-
-            CustomFilterFunctor idFilter(filter);
-            CustomFilterFunctor* p_idFilter = filter ? &idFilter : nullptr;
 
             if (!normalize) {
                 ParallelFor(0, rows, num_threads, [&](size_t row, size_t threadId) {
@@ -906,7 +1023,12 @@ class BFIndex {
                     }
                 });
             }
+
         }
+
+        // GIL is held again: hand the buffers over to numpy arrays.
+        labels_holder.release();
+        distances_holder.release();
 
         py::capsule free_when_done_l(data_numpy_l, [](void *f) {
             delete[] f;
@@ -914,7 +1036,6 @@ class BFIndex {
         py::capsule free_when_done_d(data_numpy_d, [](void *f) {
             delete[] f;
         });
-
 
         return py::make_tuple(
                 py::array_t<hnswlib::labeltype>(

@@ -41,6 +41,15 @@ print("Querying only even elements")
 # Define filter function that allows only even ids
 filter_function = lambda idx: idx%2 == 0
 # Query the elements for themselves and search only for even elements:
-# Warning: search with a filter works slow in python in multithreaded mode, therefore we set num_threads=1
+# Warning: search with a callable filter works slow in python in multithreaded mode, therefore we set num_threads=1
 labels, distances = hnsw_index.knn_query(data, k=1, num_threads=1, filter=filter_function)
 # labels contain only elements with even id
+
+# Faster alternative: pass the allowed labels directly as a collection.
+# The label set is evaluated natively in C++ and does not take the GIL,
+# so this form scales across threads. A numpy array, list, tuple or set works.
+allowed_labels = np.arange(0, num_elements, 2)
+labels, distances = hnsw_index.knn_query(
+    data, k=1, num_threads=4, filter=allowed_labels)
+# labels contain only elements with even id, identical to the callable filter
+assert np.max(np.mod(labels, 2)) == 0
