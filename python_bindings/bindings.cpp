@@ -1,4 +1,6 @@
 #include <iostream>
+#include <cstring>
+#include <memory>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -79,6 +81,52 @@ inline void assert_true(bool expr, const std::string & msg) {
     // string constant, and because we currently always compile the Python
     // bindings with exceptions enabled.
     if (!expr) throw std::runtime_error("Unpickle Error: " + msg);
+}
+
+
+// Level-0 storage backed by a CPython bytes object. The block is allocated
+// exactly like a bytes payload, so (a) the index fills it in place and (b) a
+// pickle can reference those bytes without copying them. An exactly-sized
+// immutable bytes object is written in a single pass at protocol 4, whereas a
+// bytearray / numpy payload is copied again and doubles the peak.
+//
+// A snapshot export simply returns this bytes object with one extra reference.
+// Before the index mutates level-0 it checks the object's refcount; more than
+// the index's own reference means a snapshot is outstanding, so it copies the
+// block first (see HierarchicalNSW::ensureLevel0MemoryPrivate).
+struct BytesLevel0Storage {
+    py::object bytes;               // owns the block (refcounted)
+};
+
+
+// Returns a level-0 allocator whose blocks are reference-counted bytes objects.
+// The "externally shared" predicate reports an outstanding snapshot by looking
+// at the bytes object's refcount (the index alone holds one reference).
+inline hnswlib::Level0Allocator makeBytesLevel0Allocator() {
+    return [](size_t bytes) -> std::shared_ptr<hnswlib::Level0Buffer> {
+        // Allocation may run from a thread that released the GIL (batch
+        // insertion), so acquire it explicitly for the CPython calls.
+        py::gil_scoped_acquire gil;
+        // Passing NULL leaves the payload uninitialised; the index fills it
+        // before it is read.
+        PyObject *obj = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(bytes));
+        if (obj == nullptr) {
+            throw py::error_already_set();
+        }
+        auto storage = std::make_shared<BytesLevel0Storage>();
+        storage->bytes = py::reinterpret_steal<py::object>(obj);
+        // The Level0Buffer owns the bytes object (via owner_token); the object
+        // frees its own storage, so no separate free_fn is needed.
+        return std::shared_ptr<hnswlib::Level0Buffer>(new hnswlib::Level0Buffer(
+            PyBytes_AS_STRING(storage->bytes.ptr()),
+            [](char *) {},
+            storage,
+            [storage]() {
+                // May be polled from a thread that released the GIL.
+                py::gil_scoped_acquire gil;
+                return Py_REFCNT(storage->bytes.ptr()) > 1;
+            }));
+    };
 }
 
 
@@ -201,7 +249,9 @@ class Index {
             HNSWLIB_THROW_RUNTIME_ERROR("The index is already initiated.");
         }
         cur_l = 0;
-        appr_alg = new hnswlib::HierarchicalNSW<dist_t>(l2space, maxElements, M, efConstruction, random_seed, allow_replace_deleted);
+        appr_alg = new hnswlib::HierarchicalNSW<dist_t>(
+            l2space, maxElements, M, efConstruction, random_seed, allow_replace_deleted,
+            makeBytesLevel0Allocator());
         index_inited = true;
         ep_added = false;
         appr_alg->ef_ = default_ef;
@@ -234,7 +284,9 @@ class Index {
           std::cerr << "Warning: Calling load_index for an already inited index. Old index is being deallocated." << std::endl;
           delete appr_alg;
       }
-      appr_alg = new hnswlib::HierarchicalNSW<dist_t>(l2space, path_to_index, false, max_elements, allow_replace_deleted);
+      appr_alg = new hnswlib::HierarchicalNSW<dist_t>(
+          l2space, path_to_index, false, max_elements, allow_replace_deleted,
+          makeBytesLevel0Allocator());
       cur_l = appr_alg->cur_element_count;
       index_inited = true;
     }
@@ -270,6 +322,11 @@ class Index {
         std::vector<size_t> ids = get_input_ids_and_check_shapes(ids_, rows);
 
         {
+            // Detach level-0 from an exported snapshot before any write, while
+            // still holding the GIL (copy-on-write may allocate a Python bytes
+            // object and must not run on a GIL-released worker thread).
+            appr_alg->ensureLevel0MemoryPrivate();
+
             int start = 0;
             if (!ep_added) {
                 size_t id = ids.size() ? ids.at(0) : (cur_l);
@@ -352,62 +409,49 @@ class Index {
 
     py::dict getAnnData() const { /* WARNING: Index::getAnnData is not thread-safe with Index::addItems */
         std::unique_lock <std::mutex> templock(appr_alg->global);
+        // addPoint holds label_lookup_lock (not global) while inserting, so the
+        // lookup map can grow between the size and the fill below.
+        std::unique_lock <std::mutex> label_lock(appr_alg->label_lookup_lock);
 
-        size_t level0_npy_size = appr_alg->cur_element_count * appr_alg->size_data_per_element_;
+        const size_t element_count = appr_alg->cur_element_count;
+        const size_t label_count = appr_alg->label_lookup_.size();
+        const size_t level0_npy_size = element_count * appr_alg->size_data_per_element_;
         size_t link_npy_size = 0;
-        std::vector<size_t> link_npy_offsets(appr_alg->cur_element_count);
+        std::vector<size_t> link_npy_offsets(element_count);
 
-        for (size_t i = 0; i < appr_alg->cur_element_count; i++) {
+        for (size_t i = 0; i < element_count; i++) {
             size_t linkListSize = appr_alg->element_levels_[i] > 0 ? appr_alg->size_links_per_element_ * appr_alg->element_levels_[i] : 0;
             link_npy_offsets[i] = link_npy_size;
             if (linkListSize)
                 link_npy_size += linkListSize;
         }
 
-        char* data_level0_npy = (char*)malloc(level0_npy_size);
-        char* link_list_npy = (char*)malloc(link_npy_size);
-        int* element_levels_npy = (int*)malloc(appr_alg->element_levels_.size() * sizeof(int));
-
-        hnswlib::labeltype* label_lookup_key_npy = (hnswlib::labeltype*)malloc(appr_alg->label_lookup_.size() * sizeof(hnswlib::labeltype));
-        hnswlib::tableint* label_lookup_val_npy = (hnswlib::tableint*)malloc(appr_alg->label_lookup_.size() * sizeof(hnswlib::tableint));
-
-        memset(label_lookup_key_npy, -1, appr_alg->label_lookup_.size() * sizeof(hnswlib::labeltype));
-        memset(label_lookup_val_npy, -1, appr_alg->label_lookup_.size() * sizeof(hnswlib::tableint));
+        // Small metadata blocks are copied; they are a few MB at most.
+        py::array_t<hnswlib::labeltype> label_lookup_key_npy(label_count);
+        py::array_t<hnswlib::tableint> label_lookup_val_npy(label_count);
+        py::array_t<int> element_levels_npy(element_count);
+        py::array_t<char> link_list_npy(static_cast<py::ssize_t>(link_npy_size));
 
         size_t idx = 0;
-        for (auto it = appr_alg->label_lookup_.begin(); it != appr_alg->label_lookup_.end(); ++it) {
-            label_lookup_key_npy[idx] = it->first;
-            label_lookup_val_npy[idx] = it->second;
+        for (auto it = appr_alg->label_lookup_.begin(); it != appr_alg->label_lookup_.end() && idx < label_count; ++it) {
+            label_lookup_key_npy.mutable_data()[idx] = it->first;
+            label_lookup_val_npy.mutable_data()[idx] = it->second;
             idx++;
         }
 
-        memset(link_list_npy, 0, link_npy_size);
+        memset(link_list_npy.mutable_data(), 0, link_npy_size);
 
-        memcpy(data_level0_npy, appr_alg->data_level0_memory_, level0_npy_size);
-        memcpy(element_levels_npy, appr_alg->element_levels_.data(), appr_alg->element_levels_.size() * sizeof(int));
-
-        for (size_t i = 0; i < appr_alg->cur_element_count; i++) {
-            size_t linkListSize = appr_alg->element_levels_[i] > 0 ? appr_alg->size_links_per_element_ * appr_alg->element_levels_[i] : 0;
-            if (linkListSize) {
-                memcpy(link_list_npy + link_npy_offsets[i], appr_alg->linkLists_[i], linkListSize);
-            }
+        if (element_count) {
+            memcpy(element_levels_npy.mutable_data(), appr_alg->element_levels_.data(),
+                   element_count * sizeof(int));
         }
 
-        py::capsule free_when_done_l0(data_level0_npy, [](void* f) {
-            delete[] f;
-            });
-        py::capsule free_when_done_lvl(element_levels_npy, [](void* f) {
-            delete[] f;
-            });
-        py::capsule free_when_done_lb(label_lookup_key_npy, [](void* f) {
-            delete[] f;
-            });
-        py::capsule free_when_done_id(label_lookup_val_npy, [](void* f) {
-            delete[] f;
-            });
-        py::capsule free_when_done_ll(link_list_npy, [](void* f) {
-            delete[] f;
-            });
+        for (size_t i = 0; i < element_count; i++) {
+            size_t linkListSize = appr_alg->element_levels_[i] > 0 ? appr_alg->size_links_per_element_ * appr_alg->element_levels_[i] : 0;
+            if (linkListSize) {
+                memcpy(link_list_npy.mutable_data() + link_npy_offsets[i], appr_alg->linkLists_[i], linkListSize);
+            }
+        }
 
         /*  TODO: serialize state of random generators appr_alg->level_generator_ and appr_alg->update_probability_generator_  */
         /*        for full reproducibility / to avoid re-initializing generators inside Index::createFromParams         */
@@ -415,7 +459,7 @@ class Index {
         return py::dict(
             "offset_level0"_a = appr_alg->offsetLevel0_,
             "max_elements"_a = appr_alg->max_elements_,
-            "cur_element_count"_a = (size_t)appr_alg->cur_element_count,
+            "cur_element_count"_a = element_count,
             "size_data_per_element"_a = appr_alg->size_data_per_element_,
             "label_offset"_a = appr_alg->label_offset_,
             "offset_data"_a = appr_alg->offsetData_,
@@ -431,36 +475,73 @@ class Index {
             "size_links_per_element"_a = appr_alg->size_links_per_element_,
             "allow_replace_deleted"_a = appr_alg->allow_replace_deleted_,
 
-            "label_lookup_external"_a = py::array_t<hnswlib::labeltype>(
-                { appr_alg->label_lookup_.size() },  // shape
-                { sizeof(hnswlib::labeltype) },  // C-style contiguous strides for each index
-                label_lookup_key_npy,  // the data pointer
-                free_when_done_lb),
+            "label_lookup_external"_a = std::move(label_lookup_key_npy),
+            "label_lookup_internal"_a = std::move(label_lookup_val_npy),
+            "element_levels"_a = std::move(element_levels_npy),
 
-            "label_lookup_internal"_a = py::array_t<hnswlib::tableint>(
-                { appr_alg->label_lookup_.size() },  // shape
-                { sizeof(hnswlib::tableint) },  // C-style contiguous strides for each index
-                label_lookup_val_npy,  // the data pointer
-                free_when_done_id),
+            // The level-0 block is the bulk of the snapshot (hundreds of MB for
+            // large indexes). Export it as an immutable zero-copy view whose
+            // owner keeps the index storage alive; serializing this view does
+            // not duplicate it, which keeps the save peak close to the snapshot
+            // size. The view is bytes-valued (not a numpy array) because an
+            // exactly-sized bytes object is written in a single pass at
+            // protocol 4, whereas a bytearray / numpy payload is copied again.
+            "data_level0"_a = makeLevel0Bytes(level0_npy_size),
 
-            "element_levels"_a = py::array_t<int>(
-                { appr_alg->element_levels_.size() },  // shape
-                { sizeof(int) },  // C-style contiguous strides for each index
-                element_levels_npy,  // the data pointer
-                free_when_done_lvl),
+            "link_lists"_a = std::move(link_list_npy));
+    }
 
-            // linkLists_,element_levels_,data_level0_memory_
-            "data_level0"_a = py::array_t<char>(
-                { level0_npy_size },  // shape
-                { sizeof(char) },  // C-style contiguous strides for each index
-                data_level0_npy,  // the data pointer
-                free_when_done_l0),
 
-            "link_lists"_a = py::array_t<char>(
-                { link_npy_size },  // shape
-                { sizeof(char) },  // C-style contiguous strides for each index
-                link_list_npy,  // the data pointer
-                free_when_done_ll));
+    py::object makeLevel0Bytes(size_t nbytes) const {
+        // Level-0 is already backed by a bytes object (see
+        // makeBytesLevel0Allocator). Returning that same object (with an extra
+        // reference) lets the pickle reference the bytes without copying them,
+        // so the save peak stays close to the snapshot size. The extra
+        // reference also makes the index copy-on-write before its next
+        // mutation, so the exported snapshot is unchanged by later updates.
+        std::shared_ptr<hnswlib::Level0Buffer> owner = appr_alg->getLevel0Owner();
+        if (owner && owner->owner_token) {
+            BytesLevel0Storage *storage =
+                static_cast<BytesLevel0Storage *>(owner->owner_token.get());
+            PyObject *bytes_owner = storage->bytes.ptr();
+            if (static_cast<size_t>(PyBytes_GET_SIZE(bytes_owner)) == nbytes) {
+                Py_INCREF(bytes_owner);
+                return py::reinterpret_steal<py::object>(bytes_owner);
+            }
+        }
+        // Fallback (non-bytes storage), or a capacity-shaped index: copy the
+        // populated prefix so unused (uninitialised) capacity is never exposed.
+        return py::reinterpret_steal<py::object>(
+            PyBytes_FromStringAndSize(appr_alg->getLevel0Memory(),
+                                      static_cast<Py_ssize_t>(nbytes)));
+    }
+
+
+    // Adopts an exactly-sized, bytes-backed snapshot payload as this index's
+    // level-0 storage, avoiding a full-size copy during restore. The bytes
+    // object is kept alive by the index; if a caller still holds the snapshot,
+    // the refcount probe makes the next mutation copy-on-write, so the
+    // snapshot itself stays unchanged.
+    bool adoptLevel0Bytes(const py::object &data_level0_obj, size_t level0_bytes) {
+        if (!PyBytes_Check(data_level0_obj.ptr()))
+            return false;
+        if (static_cast<size_t>(PyBytes_GET_SIZE(data_level0_obj.ptr())) != level0_bytes)
+            return false;
+        auto storage = std::make_shared<BytesLevel0Storage>();
+        // The assignment takes one reference, released when the index's
+        // Level0Buffer (and thus storage) is destroyed. The external refcount
+        // probe then reports "shared" only while a caller-held snapshot lasts.
+        storage->bytes = data_level0_obj;
+        appr_alg->installLevel0Buffer(std::shared_ptr<hnswlib::Level0Buffer>(
+            new hnswlib::Level0Buffer(
+                PyBytes_AS_STRING(storage->bytes.ptr()),
+                [](char *) {},
+                storage,
+                [storage]() {
+                    py::gil_scoped_acquire gil;
+                    return Py_REFCNT(storage->bytes.ptr()) > 1;
+                })));
+        return true;
     }
 
 
@@ -504,7 +585,9 @@ class Index {
                 d["max_elements"].cast<size_t>(),
                 d["M"].cast<size_t>(),
                 d["ef_construction"].cast<size_t>(),
-                new_index->seed);
+                new_index->seed,
+                false,
+                makeBytesLevel0Allocator());
             new_index->cur_l = d["cur_element_count"].cast<size_t>();
         }
 
@@ -553,10 +636,32 @@ class Index {
         auto label_lookup_key_npy = d["label_lookup_external"].cast<py::array_t < hnswlib::labeltype, py::array::c_style | py::array::forcecast > >();
         auto label_lookup_val_npy = d["label_lookup_internal"].cast<py::array_t < hnswlib::tableint, py::array::c_style | py::array::forcecast > >();
         auto element_levels_npy = d["element_levels"].cast<py::array_t < int, py::array::c_style | py::array::forcecast > >();
-        auto data_level0_npy = d["data_level0"].cast<py::array_t < char, py::array::c_style | py::array::forcecast > >();
         auto link_list_npy = d["link_lists"].cast<py::array_t < char, py::array::c_style | py::array::forcecast > >();
 
-        for (size_t i = 0; i < appr_alg->cur_element_count; i++) {
+        // data_level0 is normally an immutable bytes object (zero-copy export),
+        // but older snapshots carried a int8 numpy array; accept both.
+        const py::object data_level0_obj = d["data_level0"];
+        const char *data_level0_ptr = nullptr;
+        size_t data_level0_len = 0;
+        if (PyBytes_Check(data_level0_obj.ptr())) {
+            data_level0_ptr = PyBytes_AS_STRING(data_level0_obj.ptr());
+            data_level0_len = static_cast<size_t>(PyBytes_GET_SIZE(data_level0_obj.ptr()));
+        } else {
+            auto data_level0_npy = data_level0_obj.cast<
+                py::array_t<char, py::array::c_style | py::array::forcecast>>();
+            data_level0_ptr = data_level0_npy.data();
+            data_level0_len = static_cast<size_t>(data_level0_npy.size());
+        }
+
+        // The label lookup arrays are sized by the number of live labels, not
+        // by cur_element_count (they differ after deletions), so bound the loop
+        // by their own length and validate the counts line up.
+        const size_t label_count = static_cast<size_t>(label_lookup_val_npy.size());
+        assert_true(label_count != 0 || appr_alg->cur_element_count == 0,
+                    "label lookup arrays are empty");
+        assert_true(static_cast<size_t>(label_lookup_key_npy.size()) == label_count,
+                    "label lookup arrays are inconsistent");
+        for (size_t i = 0; i < label_count; i++) {
             if (label_lookup_val_npy.data()[i] < 0) {
                 HNSWLIB_THROW_RUNTIME_ERROR("Internal id cannot be negative!");
             } else {
@@ -564,7 +669,10 @@ class Index {
             }
         }
 
-        memcpy(appr_alg->element_levels_.data(), element_levels_npy.data(), element_levels_npy.nbytes());
+        assert_true(element_levels_npy.size() >= static_cast<py::ssize_t>(appr_alg->cur_element_count),
+                    "element_levels array is too small");
+        memcpy(appr_alg->element_levels_.data(), element_levels_npy.data(),
+               static_cast<size_t>(element_levels_npy.size()) * sizeof(int));
 
         size_t link_npy_size = 0;
         std::vector<size_t> link_npy_offsets(appr_alg->cur_element_count);
@@ -575,8 +683,21 @@ class Index {
             if (linkListSize)
                 link_npy_size += linkListSize;
         }
+        assert_true(static_cast<size_t>(link_list_npy.size()) >= link_npy_size,
+                    "link_lists array is too small");
 
-        memcpy(appr_alg->data_level0_memory_, data_level0_npy.data(), data_level0_npy.nbytes());
+        // Copy in the level-0 bytes. If the state carries a bytes object sized
+        // exactly like this index's level-0 capacity and nothing else
+        // references it (the usual case for a freshly unpickled snapshot), take
+        // it over instead of copying: the index then owns the block, saving a
+        // full-size duplicate at restore. The capacity (not the populated
+        // length) must match, or later inserts would write past the block.
+        const size_t level0_used_bytes = appr_alg->cur_element_count * appr_alg->size_data_per_element_;
+        const size_t level0_capacity_bytes = appr_alg->level0CapacityBytes();
+        assert_true(data_level0_len >= level0_used_bytes, "data_level0 array is too small");
+        if (!adoptLevel0Bytes(data_level0_obj, level0_capacity_bytes)) {
+            memcpy(appr_alg->data_level0_memory_, data_level0_ptr, level0_used_bytes);
+        }
 
         for (size_t i = 0; i < appr_alg->max_elements_; i++) {
             size_t linkListSize = appr_alg->element_levels_[i] > 0 ? appr_alg->size_links_per_element_ * appr_alg->element_levels_[i] : 0;
@@ -677,11 +798,13 @@ class Index {
                 });
             }
         }
+        // `f` is a void*, so delete[] cannot infer the element type; cast back
+        // to the matching pointer type to pair with the new[] above.
         py::capsule free_when_done_l(data_numpy_l, [](void* f) {
-            delete[] f;
+            delete[] static_cast<hnswlib::labeltype*>(f);
             });
         py::capsule free_when_done_d(data_numpy_d, [](void* f) {
-            delete[] f;
+            delete[] static_cast<dist_t*>(f);
             });
 
         return py::make_tuple(
@@ -909,10 +1032,10 @@ class BFIndex {
         }
 
         py::capsule free_when_done_l(data_numpy_l, [](void *f) {
-            delete[] f;
+            delete[] static_cast<hnswlib::labeltype*>(f);
         });
         py::capsule free_when_done_d(data_numpy_d, [](void *f) {
-            delete[] f;
+            delete[] static_cast<dist_t*>(f);
         });
 
 

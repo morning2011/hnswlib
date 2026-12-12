@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <list>
@@ -19,6 +20,50 @@ namespace hnswlib {
 typedef unsigned int tableint;
 constexpr tableint kInvalidInternalId = std::numeric_limits<tableint>::max();
 typedef unsigned int linklistsizeint;
+
+// Owns the contiguous level-0 storage of an index. `free_fn` releases the
+// underlying block and `owner_token` keeps the embedder object that provides
+// it alive. The Python bindings use these to back level-0 with a bytes object
+// so a pickle can alias the storage instead of copying it; the header itself
+// stays free of host-language dependencies. `is_externally_shared` lets the
+// embedder report that the storage is referenced outside the index (an
+// exported snapshot), which forces copy-on-write before the next mutation.
+struct Level0Buffer {
+    char *data;
+    std::function<void(char *)> free_fn;
+    std::shared_ptr<void> owner_token;
+    std::function<bool()> is_externally_shared;
+
+    explicit Level0Buffer(size_t size)
+        : data((char *) malloc(size)), free_fn([](char *p) { free(p); }) {}
+
+    Level0Buffer(char *memory,
+                 std::function<void(char *)> fn,
+                 std::shared_ptr<void> token = nullptr,
+                 std::function<bool()> shared_check = nullptr)
+        : data(memory),
+          free_fn(std::move(fn)),
+          owner_token(std::move(token)),
+          is_externally_shared(std::move(shared_check)) {}
+
+    ~Level0Buffer() {
+        if (data != nullptr && free_fn) {
+            free_fn(data);
+        }
+    }
+
+    bool externallyShared() const {
+        return is_externally_shared && is_externally_shared();
+    }
+
+ private:
+    Level0Buffer(const Level0Buffer &);
+    Level0Buffer &operator=(const Level0Buffer &);
+};
+
+// Allocates a Level0Buffer of `size` bytes. Embedders may supply one that
+// backs the block with host-language reference-counted storage.
+typedef std::function<std::shared_ptr<Level0Buffer>(size_t)> Level0Allocator;
 
 template<typename dist_t>
 class HierarchicalNSW : public AlgorithmInterface<dist_t> {
@@ -54,6 +99,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     size_t offsetData_{0}, offsetLevel0_{0}, label_offset_{ 0 };
 
     char *data_level0_memory_{nullptr};
+    // Owns the level-0 block. Python snapshot views hold a reference to it, so
+    // exported state stays valid after the index is destroyed or resized.
+    std::shared_ptr<Level0Buffer> data_level0_owner_{nullptr};
+    // How level-0 blocks are allocated. Defaults to a plain malloc block; the
+    // Python bindings install a bytes-backed allocator so snapshots can alias
+    // the storage instead of copying it.
+    Level0Allocator level0_allocator_{nullptr};
     char **linkLists_{nullptr};
     std::vector<int> element_levels_;  // keeps level of each element
 
@@ -86,8 +138,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         const std::string &location,
         bool nmslib = false,
         size_t max_elements = 0,
-        bool allow_replace_deleted = false)
-        : allow_replace_deleted_(allow_replace_deleted) {
+        bool allow_replace_deleted = false,
+        Level0Allocator level0_allocator = nullptr)
+        : allow_replace_deleted_(allow_replace_deleted),
+          level0_allocator_(std::move(level0_allocator)) {
         loadIndex(location, s, max_elements);
     }
 
@@ -98,11 +152,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         size_t M = 16,
         size_t ef_construction = 200,
         size_t random_seed = 100,
-        bool allow_replace_deleted = false)
+        bool allow_replace_deleted = false,
+        Level0Allocator level0_allocator = nullptr)
         : label_op_locks_(MAX_LABEL_OPERATION_LOCKS),
             link_list_locks_(max_elements),
             element_levels_(max_elements),
-            allow_replace_deleted_(allow_replace_deleted) {
+            allow_replace_deleted_(allow_replace_deleted),
+            level0_allocator_(std::move(level0_allocator)) {
         max_elements_ = max_elements;
         num_deleted_ = 0;
         data_size_ = s->get_data_size();
@@ -129,7 +185,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         label_offset_ = size_links_level0_ + data_size_;
         offsetLevel0_ = 0;
 
-        data_level0_memory_ = (char *) malloc(max_elements_ * size_data_per_element_);
+        // The block is owned by a Level0Buffer; the embedder may install an
+        // allocator that backs it with reference counted storage.
+        installLevel0Buffer(allocateLevel0(level0CapacityBytes()));
         if (data_level0_memory_ == nullptr) {
             HNSWLIB_THROW_RUNTIME_ERROR("Not enough memory to allocate for level 0");
         }
@@ -147,6 +205,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             HNSWLIB_THROW_RUNTIME_ERROR(
                 "Not enough memory: HierarchicalNSW failed to allocate linklists");
         }
+        memset(linkLists_, 0, sizeof(void *) * max_elements_);
 
         size_links_per_element_ = maxM_ * sizeof(tableint) + sizeof(linklistsizeint);
         mult_ = 1 / log(1.0 * M_);
@@ -159,7 +218,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
     void clear() {
-        free(data_level0_memory_);
+        // data_level0_owner_ may be shared with Python views exported by the
+        // bindings (zero-copy pickle state); dropping our reference is safe,
+        // the last holder frees the memory.
+        data_level0_owner_.reset();
         data_level0_memory_ = nullptr;
         for (tableint i = 0; i < cur_element_count; i++) {
             if (element_levels_[i] > 0)
@@ -285,10 +347,16 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             tableint *datal = (tableint *) (data + 1);
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-            _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
-            _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
-            _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
-            _mm_prefetch(getDataByInternalId(*(datal + 1)), _MM_HINT_T0);
+            // Only prefetch neighbours that actually exist: reading past the
+            // stored count touched memory outside the link list allocation.
+            if (size > 0) {
+                _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
+                _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
+                _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
+            }
+            if (size > 1) {
+                _mm_prefetch(getDataByInternalId(*(datal + 1)), _MM_HINT_T0);
+            }
 #endif
 #endif
 
@@ -297,8 +365,10 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 //                    if (candidate_id == 0) continue;
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                _mm_prefetch((char *) (visited_array + *(datal + j + 1)), _MM_HINT_T0);
-                _mm_prefetch(getDataByInternalId(*(datal + j + 1)), _MM_HINT_T0);
+                if (j + 1 < size) {
+                    _mm_prefetch((char *) (visited_array + *(datal + j + 1)), _MM_HINT_T0);
+                    _mm_prefetch(getDataByInternalId(*(datal + j + 1)), _MM_HINT_T0);
+                }
 #endif
 #endif
                 if (visited_array[candidate_id] == visited_array_tag) continue;
@@ -308,11 +378,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 dist_t dist1 = fstdistfunc_(data_point, currObj1, dist_func_param_);
                 if (top_candidates.size() < ef_construction_ || lowerBound > dist1) {
                     candidateSet.emplace(-dist1, candidate_id);
-#ifdef USE_SSE
-#if HNSWLIB_USE_PREFETCH
-                    _mm_prefetch(getDataByInternalId(candidateSet.top().second), _MM_HINT_T0);
-#endif
-#endif
+                    // (the prefetch that used to read candidateSet.top() after
+                    //  emplace is redundant with the loop prefetch above)
 
                     if (!isMarkedDeleted(candidate_id))
                         top_candidates.emplace(dist1, candidate_id);
@@ -395,10 +462,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-            _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
-            _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
-            _mm_prefetch(data_level0_memory_ + (*(data + 1)) * size_data_per_element_ + offsetData_, _MM_HINT_T0);
-            _mm_prefetch((char *) (data + 2), _MM_HINT_T0);
+            if (size > 0) {
+                _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
+                _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
+                _mm_prefetch(data_level0_memory_ + (*(data + 1)) * size_data_per_element_ + offsetData_, _MM_HINT_T0);
+                _mm_prefetch((char *) (data + 2), _MM_HINT_T0);
+            }
 #endif
 #endif
 
@@ -407,9 +476,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 //                    if (candidate_id == 0) continue;
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                _mm_prefetch((char *) (visited_array + *(data + j + 1)), _MM_HINT_T0);
-                _mm_prefetch(data_level0_memory_ + (*(data + j + 1)) * size_data_per_element_ + offsetData_,
-                                _MM_HINT_T0);  ////////////
+                if (j < size) {
+                    _mm_prefetch((char *) (visited_array + *(data + j + 1)), _MM_HINT_T0);
+                    _mm_prefetch(data_level0_memory_ + (*(data + j + 1)) * size_data_per_element_ + offsetData_,
+                                    _MM_HINT_T0);  ////////////
+                }
 #endif
 #endif
                 if (!(visited_array[candidate_id] == visited_array_tag)) {
@@ -661,6 +732,70 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return next_closest_entry_point;
     }
 
+    // Exposes the level-0 block for zero-copy snapshot export by the Python
+    // bindings. The returned pointer is valid while the shared owner is held.
+    char *getLevel0Memory() const {
+        return data_level0_memory_;
+    }
+
+    // Number of bytes of level-0 memory that are actually populated.
+    size_t getLevel0UsedBytes() const {
+        return cur_element_count * size_data_per_element_;
+    }
+
+    // Returns the block that backs level-0, or nullptr for a plain malloc
+    // allocation that this index owns exclusively.
+    std::shared_ptr<Level0Buffer> getLevel0Owner() const {
+        return data_level0_owner_;
+    }
+
+    bool ownsLevel0Memory() const {
+        if (!data_level0_owner_)
+            return true;
+        return data_level0_owner_.use_count() <= 1 && !data_level0_owner_->externallyShared();
+    }
+
+    // Called before writing to level-0 memory. If an exported snapshot view
+    // still refers to the current block, switch to a private copy first
+    // (copy-on-write), so the exported state stays a point-in-time snapshot.
+    // Takes the global lock because getAnnData reads the block pointer under it.
+    Status ensureLevel0MemoryPrivate() {
+        if (ownsLevel0Memory())
+            return OkStatus();
+        std::unique_lock <std::mutex> templock(global);
+        // Re-check under the lock: a concurrent snapshot may have been dropped.
+        if (ownsLevel0Memory())
+            return OkStatus();
+        std::shared_ptr<Level0Buffer> private_copy = allocateLevel0(level0CapacityBytes());
+        if (!private_copy || private_copy->data == nullptr)
+            return Status("Not enough memory: failed to copy level 0 for a private snapshot");
+        if (data_level0_memory_ != nullptr)
+            memcpy(private_copy->data, data_level0_memory_, getLevel0UsedBytes());
+        data_level0_owner_ = private_copy;
+        data_level0_memory_ = private_copy->data;
+        return OkStatus();
+    }
+
+    // Allocates a level-0 block using the configured strategy.
+    std::shared_ptr<Level0Buffer> allocateLevel0(size_t bytes) const {
+        if (level0_allocator_) {
+            return level0_allocator_(bytes);
+        }
+        return std::shared_ptr<Level0Buffer>(new Level0Buffer(bytes));
+    }
+
+    // Replaces the level-0 block with an externally allocated buffer whose
+    // storage, release and lifetime are described by the buffer itself.
+    void installLevel0Buffer(std::shared_ptr<Level0Buffer> buffer) {
+        data_level0_owner_ = std::move(buffer);
+        data_level0_memory_ = data_level0_owner_ ? data_level0_owner_->data : nullptr;
+    }
+
+    // Size in bytes of a freshly allocated (empty) level-0 block.
+    size_t level0CapacityBytes() const {
+        return max_elements_ * size_data_per_element_;
+    }
+
     void resizeIndex(size_t new_max_elements) {
         Status status = resizeIndexNoExceptions(new_max_elements);
         if (!status.ok()) {
@@ -678,17 +813,29 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         std::vector<std::mutex>(new_max_elements).swap(link_list_locks_);
 
-        // Reallocate base layer
-        char * data_level0_memory_new = (char *) realloc(data_level0_memory_, new_max_elements * size_data_per_element_);
-        if (data_level0_memory_new == nullptr)
+        // Reallocate base layer. A copy-and-swap is used instead of realloc:
+        // zero-copy views exported by the bindings may still reference the old
+        // block, so it must not be moved or freed underneath them.
+        const size_t copied_bytes =
+            std::min(max_elements_, new_max_elements) * size_data_per_element_;
+        std::shared_ptr<Level0Buffer> new_level0 =
+            allocateLevel0(new_max_elements * size_data_per_element_);
+        if (!new_level0 || new_level0->data == nullptr)
             return Status("Not enough memory: resizeIndex failed to allocate base layer");
-        data_level0_memory_ = data_level0_memory_new;
+        if (data_level0_memory_ != nullptr)
+            memcpy(new_level0->data, data_level0_memory_, copied_bytes);
+        data_level0_owner_ = new_level0;
+        data_level0_memory_ = new_level0->data;
 
         // Reallocate all other layers
+        const size_t old_max_elements = max_elements_;
         char ** linkLists_new = (char **) realloc(linkLists_, sizeof(void *) * new_max_elements);
         if (linkLists_new == nullptr)
             return Status("Not enough memory: resizeIndex failed to allocate other layers");
         linkLists_ = linkLists_new;
+        if (new_max_elements > old_max_elements)
+            memset(linkLists_ + old_max_elements, 0,
+                   sizeof(void *) * (new_max_elements - old_max_elements));
 
         max_elements_ = new_max_elements;
         return OkStatus();
@@ -859,9 +1006,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         input.seekg(pos, input.beg);
 
-        data_level0_memory_ = (char *) malloc(max_elements * size_data_per_element_);
-        if (data_level0_memory_ == nullptr)
+        std::shared_ptr<Level0Buffer> new_level0 =
+            allocateLevel0(static_cast<size_t>(max_elements) * size_data_per_element_);
+        if (!new_level0 || new_level0->data == nullptr)
             return Status("Not enough memory: loadIndex failed to allocate level0");
+        data_level0_owner_ = new_level0;
+        data_level0_memory_ = new_level0->data;
         input.read(data_level0_memory_, cur_element_count * size_data_per_element_);
 
         size_links_per_element_ = maxM_ * sizeof(tableint) + sizeof(linklistsizeint);
@@ -875,6 +1025,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         linkLists_ = (char **) malloc(sizeof(void *) * max_elements);
         if (linkLists_ == nullptr)
             return Status("Not enough memory: loadIndex failed to allocate linklists");
+        // Slots past cur_element_count are used by later insertions; they must
+        // start as nullptr so a failed/duplicate insert never frees garbage.
+        memset(linkLists_, 0, sizeof(void *) * max_elements);
         element_levels_ = std::vector<int>(max_elements);
         revSize_ = 1.0 / mult_;
         ef_ = 10;
@@ -1205,13 +1358,17 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                     tableint *datal = (tableint *) (data + 1);
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                    _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
+                    if (size > 0) {
+                        _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
+                    }
 #endif
 #endif
                     for (int i = 0; i < size; i++) {
 #ifdef USE_SSE
 #if HNSWLIB_USE_PREFETCH
-                        _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
+                        if (i + 1 < size) {
+                            _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
+                        }
 #endif
 #endif
                         tableint cand = datal[i];
@@ -1341,8 +1498,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         memcpy(getDataByInternalId(cur_c), data_point, data_size_);
 
         if (curlevel) {
+            // Replace (and release) any link list this slot already had. Slots
+            // are initialised to nullptr and reused after a failed insert, so
+            // assigning without releasing would leak and a stale pointer would
+            // be double-freed by clear().
+            free(linkLists_[cur_c]);
             linkLists_[cur_c] = (char *) malloc(size_links_per_element_ * curlevel + 1);
             if (linkLists_[cur_c] == nullptr) {
+                element_levels_[cur_c] = 0;
                 return Status("Not enough memory: addPoint failed to allocate linklist");
             }
             memset(linkLists_[cur_c], 0, size_links_per_element_ * curlevel + 1);
@@ -1579,6 +1742,10 @@ private:
     Status markDeletedInternal(tableint internalId) {
         assert(internalId < cur_element_count);
         if (!isMarkedDeleted(internalId)) {
+            Status cow_status = ensureLevel0MemoryPrivate();
+            if (!cow_status.ok()) {
+                return cow_status;
+            }
             unsigned char *ll_cur = ((unsigned char *)get_linklist0(internalId))+2;
             *ll_cur |= DELETE_MARK;
             num_deleted_ += 1;
@@ -1598,6 +1765,10 @@ private:
     Status unmarkDeletedInternal(tableint internalId) {
         assert(internalId < cur_element_count);
         if (isMarkedDeleted(internalId)) {
+            Status cow_status = ensureLevel0MemoryPrivate();
+            if (!cow_status.ok()) {
+                return cow_status;
+            }
             unsigned char *ll_cur = ((unsigned char *)get_linklist0(internalId)) + 2;
             *ll_cur &= ~DELETE_MARK;
             num_deleted_ -= 1;
